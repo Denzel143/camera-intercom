@@ -1,191 +1,234 @@
 <!DOCTYPE html>
 <html lang="id">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Program 1 - Kamera (Komunikasi Dua Arah)</title>
-    <style>
-        * { margin: 0; padding: 0; box-sizing: border-box; }
-        body, html { width: 100%; height: 100%; overflow: hidden; background-color: #000; }
-        #canvas-efek { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; z-index: 1; }
-        #sumber-video-asli { display: none; }
-        .status-message {
-            position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
-            background-color: rgba(0, 0, 0, 0.7); color: white; padding: 20px; max-width: 80%;
-            border-radius: 10px; text-align: center; z-index: 5; font-family: Arial, sans-serif;
-            transition: opacity .4s;
-        }
-        #conn-pill {
-            position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 6;
-            background: rgba(251,188,4,.92); color: #000; font: bold 13px Arial, sans-serif;
-            padding: 6px 14px; border-radius: 16px; opacity: 0; pointer-events: none; transition: opacity .3s;
-        }
-        #conn-pill.show { opacity: 1; }
-        .hidden { opacity: 0; pointer-events: none; }
-    </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Program 1 - Kamera (Cloudflare Tunnel)</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body, html { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: Arial, sans-serif; }
+#cv { position: fixed; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
+#src { display: none; }
+#awake { position: fixed; bottom: 0; right: 0; width: 2px; height: 2px; opacity: .01; pointer-events: none; }
+#pill { position: fixed; top: 12px; left: 50%; -webkit-transform: translateX(-50%); transform: translateX(-50%);
+  z-index: 6; color: #fff; font-size: 13px; font-weight: bold; padding: 7px 14px; border-radius: 16px;
+  background: rgba(90,90,90,.85); white-space: nowrap; max-width: 94%; overflow: hidden; text-overflow: ellipsis; }
+#pill.live { background: rgba(26,160,60,.9); }
+#pill.warn { background: rgba(251,188,4,.95); color: #000; }
+#pill.bad { background: rgba(217,48,37,.9); }
+.status-message { position: fixed; top: 50%; left: 50%; -webkit-transform: translate(-50%,-50%); transform: translate(-50%,-50%);
+  background: rgba(0,0,0,.75); color: #fff; padding: 20px; max-width: 80%; border-radius: 10px; text-align: center; z-index: 5; }
+.hidden { display: none; }
+</style>
 </head>
 <body>
-    <video id="sumber-video-asli" autoplay playsinline muted></video>
-    <canvas id="canvas-efek"></canvas>
-    <div id="conn-pill"></div>
-    <div class="status-message" id="statusMessage">
-        <h2>Kamera Pengirim Efek</h2>
-        <p>Menginisialisasi...</p>
-    </div>
+<video id="src" autoplay playsinline muted></video>
+<canvas id="cv"></canvas>
+<video id="awake" muted playsinline loop></video>
+<div id="pill" class="warn">Memulai…</div>
+<div class="status-message" id="statusMessage"><h2>Kamera Pengirim</h2><p>Menginisialisasi...</p></div>
 
-    <script src="https://download.agora.io/sdk/release/AgoraRTC_N-4.20.2.js"></script>
-    <script>
-        const sumberVideoAsli = document.getElementById('sumber-video-asli');
-        const canvasEfek = document.getElementById('canvas-efek');
-        const ctx = canvasEfek.getContext('2d', { alpha: false });
-        const statusMessage = document.getElementById('statusMessage');
-        const connPill = document.getElementById('conn-pill');
+<script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-database.js"></script>
+<script>
+(function () {
+  var firebaseConfig = {
+    apiKey: "AIzaSyDJr-6PSzrDEC7J9XfI38g3C_r65x9OlLA",
+    authDomain: "public-database-e58ab.firebaseapp.com",
+    databaseURL: "https://public-database-e58ab-default-rtdb.firebaseio.com",
+    projectId: "public-database-e58ab",
+    storageBucket: "public-database-e58ab.firebasestorage.app",
+    messagingSenderId: "595860953738",
+    appId: "1:595860953738:web:d0ad19f96351191137ab73",
+    measurementId: "G-QCYP5Y72J8"
+  };
+  firebase.initializeApp(firebaseConfig);
+  var db = firebase.database();
 
-        const APP_ID = "bdc4d3eed2ba4f32bc2b81f9473fb816";
-        const TOKEN = null;
-        const CHANNEL = "cctv-channel-1";
-        const client = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
+  function $(id) { return document.getElementById(id); }
+  var src = $('src'), cv = $('cv'), ctx = cv.getContext('2d'), pill = $('pill'), msg = $('statusMessage');
+  var AC = window.AudioContext || window.webkitAudioContext;
+  var hasFilter = 'filter' in ctx;
 
-        let localAudioTrack = null;
-        let customVideoTrack = null;
-        let started = false;
-        let wakeLock = null;
-        const speakingUsers = new Set(); // monitor yang sedang bicara
-        const hasCtxFilter = 'filter' in ctx; // Safari tidak mendukung ctx.filter
+  var stream = null, ws = null, tunnelUrl = null, monitors = 0, fbOk = false;
+  var retry = 0, retryTimer = null, sending = false, loopTimer = null, busy = false;
+  var actx = null, nextT = 0, lastTalk = 0;
+  var HDR1 = new Uint8Array([1]);
 
-        function updateStatus(message, show = true) {
-            statusMessage.querySelector('p').innerText = message;
-            statusMessage.classList.toggle('hidden', !show);
+  function setPill(text, cls) { pill.textContent = text; pill.className = cls || ''; }
+  function status(text, show) { msg.querySelector('p').textContent = text; msg.className = 'status-message' + (show === false ? ' hidden' : ''); }
+
+  function refresh() {
+    if (!fbOk) return setPill('Firebase terputus…', 'bad');
+    if (!tunnelUrl) return setPill('Menunggu URL tunnel dari server…', 'warn');
+    if (monitors < 1) return setPill('○ Tidak ada monitor — standby, tidak mengirim data', '');
+    if (ws && ws.readyState === 1) return setPill('● ' + monitors + ' monitor terhubung — mengirim video', 'live');
+    setPill('Menghubungkan ke server…', 'warn');
+  }
+
+  // ---------- Kamera ----------
+  function getMedia(c, ok, fail) {
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) { navigator.mediaDevices.getUserMedia(c).then(ok, fail); return; }
+    var g = navigator.getUserMedia || navigator.webkitGetUserMedia || navigator.mozGetUserMedia;
+    if (!g) { fail(new Error('getUserMedia tidak didukung browser ini')); return; }
+    g.call(navigator, c, ok, fail);
+  }
+
+  // Coba konfigurasi dari yang terbaik; Chrome lama bisa menolak constraint modern
+  var TRIES = [
+    { video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: true },
+    { video: true, audio: true },
+    { video: true }
+  ];
+  function startCamera(i) {
+    getMedia(TRIES[i], function (s) {
+      stream = s;
+      if ('srcObject' in src) src.srcObject = s; else src.src = window.URL.createObjectURL(s);
+      src.onloadedmetadata = function () { try { src.play(); } catch (e) {} };
+      status('', false);
+      setupAudio();
+      listen();
+    }, function (err) {
+      if (i + 1 < TRIES.length && err && err.name !== 'NotAllowedError' && err.name !== 'PermissionDeniedError') return startCamera(i + 1);
+      status('Gagal mengakses kamera: ' + (err && (err.message || err.name)), true);
+      setPill('Kamera tidak tersedia', 'bad');
+    });
+  }
+
+  // ---------- Kirim video (hanya saat ada monitor) ----------
+  function draw() {
+    var w = src.videoWidth, h = src.videoHeight;
+    if (!w || !h) return false;
+    var k = Math.min(1, 640 / w), cw = Math.round(w * k), ch = Math.round(h * k);
+    if (cv.width !== cw || cv.height !== ch) { cv.width = cw; cv.height = ch; }
+    ctx.save();
+    if (hasFilter) ctx.filter = 'grayscale(100%)';
+    if (window.innerHeight > window.innerWidth) { ctx.translate(cw, ch); ctx.scale(-1, -1); }
+    ctx.drawImage(src, 0, 0, cw, ch);
+    ctx.restore();
+    if (!hasFilter) { ctx.globalCompositeOperation = 'saturation'; ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cw, ch); ctx.globalCompositeOperation = 'source-over'; }
+    return true;
+  }
+  function sendFrame() {
+    if (busy || !ws || ws.readyState !== 1 || ws.bufferedAmount > 300000) return; // lewati frame jika jaringan lambat
+    busy = true;
+    var done = function (b) { if (b && ws && ws.readyState === 1) ws.send(new Blob([HDR1, b])); busy = false; };
+    if (cv.toBlob) cv.toBlob(done, 'image/jpeg', 0.55);
+    else {
+      var bin = window.atob(cv.toDataURL('image/jpeg', 0.55).split(',')[1]), u = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+      done(new Blob([u]));
+    }
+  }
+  function loop() {
+    if (!sending) return;
+    if (draw()) sendFrame();
+    loopTimer = setTimeout(loop, 110); // ~9 fps
+  }
+  function setSending(on) {
+    if (on === sending) return;
+    sending = on; clearTimeout(loopTimer);
+    if (on) loop(); else ctx.clearRect(0, 0, cv.width, cv.height);
+  }
+
+  // ---------- Audio (PCM 16-bit mono; header: [tipe, rateLo, rateHi]) ----------
+  function setupAudio() {
+    if (!AC || !stream.getAudioTracks().length) return;
+    try {
+      actx = new AC();
+      var srcNode = actx.createMediaStreamSource(stream);
+      var proc = actx.createScriptProcessor(4096, 1, 1), mute = actx.createGain();
+      mute.gain.value = 0;
+      srcNode.connect(proc); proc.connect(mute); mute.connect(actx.destination);
+      proc.onaudioprocess = function (e) {
+        if (!sending || !ws || ws.readyState !== 1 || Date.now() - lastTalk < 600) return; // diam saat monitor bicara
+        var inp = e.inputBuffer.getChannelData(0), r = Math.max(1, Math.round(actx.sampleRate / 22050));
+        var n = Math.floor(inp.length / r), pcm = new Int16Array(n);
+        for (var i = 0; i < n; i++) {
+          var s = 0; for (var j = 0; j < r; j++) s += inp[i * r + j];
+          s = Math.max(-1, Math.min(1, s / r)); pcm[i] = s * 32767;
         }
+        var rate = Math.round(actx.sampleRate / r);
+        ws.send(new Blob([new Uint8Array([2, rate & 255, rate >> 8]), pcm]));
+      };
+    } catch (e) { actx = null; }
+  }
+  function onTalk(buf) {
+    lastTalk = Date.now();
+    if (!actx) return;
+    var u8 = new Uint8Array(buf, 0, 3), rate = u8[1] | (u8[2] << 8), pcm = new Int16Array(buf.slice(3));
+    var ab = actx.createBuffer(1, pcm.length, rate), d = ab.getChannelData(0);
+    for (var i = 0; i < pcm.length; i++) d[i] = pcm[i] / 32768;
+    var s = actx.createBufferSource(); s.buffer = ab; s.connect(actx.destination);
+    var t = Math.max(actx.currentTime + 0.12, nextT); s.start(t); nextT = t + ab.duration;
+  }
 
-        function handleError(err, context) {
-            console.error(context, err);
-            updateStatus(`Error: ${context} - ${err.message || err.name}`);
-        }
+  // ---------- WebSocket ke server (hanya terbuka saat ada monitor) ----------
+  function closeWs() {
+    if (ws) { var w = ws; ws = null; w.onclose = null; try { w.close(); } catch (e) {} }
+    setSending(false); busy = false;
+  }
+  function retrySoon() {
+    if (monitors < 1 || !tunnelUrl) return;
+    retry++; clearTimeout(retryTimer); retryTimer = setTimeout(connect, Math.min(1000 * retry, 10000));
+  }
+  function connect() {
+    clearTimeout(retryTimer);
+    if (!tunnelUrl || monitors < 1 || !stream) return;
+    closeWs();
+    var w;
+    try { w = new WebSocket(tunnelUrl.replace(/^http/, 'ws') + '/ws?role=camera'); } catch (e) { retrySoon(); return; }
+    ws = w; w.binaryType = 'arraybuffer';
+    w.onopen = function () { if (ws !== w) return; retry = 0; setSending(true); refresh(); };
+    w.onmessage = function (e) { if (typeof e.data !== 'string' && new Uint8Array(e.data, 0, 1)[0] === 3) onTalk(e.data); };
+    w.onclose = function () { if (ws !== w) return; ws = null; setSending(false); refresh(); retrySoon(); };
+    w.onerror = function () {};
+  }
 
-        function setMic(muted) { if (localAudioTrack) localAudioTrack.setMuted(muted); }
+  // ---------- Firebase: URL tunnel & kehadiran monitor ----------
+  function listen() {
+    db.ref('.info/connected').on('value', function (s) {
+      fbOk = !!s.val();
+      if (fbOk) { var me = db.ref('cctv/camera'); me.onDisconnect().remove(); me.set({ online: true, ts: firebase.database.ServerValue.TIMESTAMP }); }
+      refresh();
+    });
+    db.ref('cctv/tunnel').on('value', function (s) {
+      var v = s.val(), u = (v && v.url) || null;
+      if (u === tunnelUrl) return;
+      tunnelUrl = u; retry = 0; closeWs(); refresh(); connect(); // URL baru: sambung ulang otomatis
+    });
+    db.ref('cctv/monitors').on('value', function (s) {
+      monitors = s.numChildren();
+      if (monitors < 1) { clearTimeout(retryTimer); closeWs(); }
+      else if (!ws) { retry = 0; connect(); }
+      refresh();
+    });
+  }
 
-        // Layar dijaga tetap menyala agar siaran tidak berhenti
-        async function keepAwake() {
-            try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
-        }
-        document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'visible') keepAwake();
-        });
+  // ---------- Anti-sleep untuk Chrome lama (tanpa Wake Lock API) ----------
+  function antiSleep() {
+    try { // video kecil yang terus berputar membuat Android menahan layar tetap menyala
+      var c = document.createElement('canvas'), x = c.getContext('2d'), v = $('awake'), t = 0;
+      c.width = c.height = 16;
+      if (c.captureStream) {
+        setInterval(function () { x.fillStyle = (t++ % 2) ? '#000' : '#020202'; x.fillRect(0, 0, 16, 16); }, 500);
+        v.srcObject = c.captureStream(2); v.play();
+      }
+    } catch (e) {}
+    function wl() { try { if (navigator.wakeLock) navigator.wakeLock.request('screen'); } catch (e) {} }
+    wl(); document.addEventListener('visibilitychange', function () { if (!document.hidden) wl(); });
+  }
+  function onGesture() { // satu ketukan: aktifkan audio & putar video anti-sleep
+    if (actx && actx.resume) actx.resume();
+    try { $('awake').play(); src.play(); } catch (e) {}
+  }
+  document.addEventListener('touchstart', onGesture);
+  document.addEventListener('click', onGesture);
+  window.addEventListener('pagehide', function () { try { db.ref('cctv/camera').remove(); } catch (e) {} });
 
-        // --- Komunikasi dari monitor ---
-        function setupRemoteEvents() {
-            AgoraRTC.onAudioAutoplayFailed = () => {
-                updateStatus("Ketuk layar sekali agar suara monitor terdengar.");
-                window.addEventListener('click', () => updateStatus('', false), { once: true });
-            };
-
-            client.on("user-published", async (user, mediaType) => {
-                if (mediaType !== "audio") return;
-                try {
-                    await client.subscribe(user, "audio");
-                    user.audioTrack.play();
-                    speakingUsers.add(user.uid);
-                    setMic(true); // cegah gema
-                } catch (e) { console.error(e); }
-            });
-            const monitorDone = (user) => {
-                speakingUsers.delete(user.uid);
-                if (speakingUsers.size === 0) setMic(false);
-            };
-            client.on("user-unpublished", (user, mediaType) => { if (mediaType === "audio") monitorDone(user); });
-            client.on("user-left", monitorDone); // monitor keluar saat bicara: mic tidak boleh macet
-
-            client.on("connection-state-change", (cur) => {
-                const label = { CONNECTING: 'Menyambung…', RECONNECTING: 'Menyambung ulang…', DISCONNECTED: 'Terputus' }[cur];
-                connPill.textContent = label || '';
-                connPill.classList.toggle('show', !!label);
-            });
-        }
-
-        async function getStream() {
-            const video = { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } };
-            const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-            try {
-                return await navigator.mediaDevices.getUserMedia({ audio, video });
-            } catch (err) {
-                if (err.name === 'NotFoundError' || err.name === 'OverconstrainedError') {
-                    const s = await navigator.mediaDevices.getUserMedia({ video }); // tanpa mikrofon
-                    updateStatus("Mikrofon tidak ditemukan, siaran tanpa audio.");
-                    return s;
-                }
-                throw err;
-            }
-        }
-
-        async function startBroadcast() {
-            if (started) return;
-            started = true;
-            updateStatus("Meminta izin kamera...");
-            try {
-                const stream = await getStream();
-                sumberVideoAsli.srcObject = stream;
-                await new Promise(r => { sumberVideoAsli.onloadedmetadata = r; });
-                await sumberVideoAsli.play();
-                drawFrame();
-                keepAwake();
-                await connectToAgora(stream);
-            } catch (err) {
-                started = false;
-                handleError(err, "Gagal mengakses kamera.");
-            }
-        }
-
-        function drawFrame() {
-            const w = sumberVideoAsli.videoWidth, h = sumberVideoAsli.videoHeight;
-            if (w && h) {
-                // Ubah ukuran hanya jika berubah (mengubah width mereset kanvas)
-                if (canvasEfek.width !== w || canvasEfek.height !== h) { canvasEfek.width = w; canvasEfek.height = h; }
-                ctx.save();
-                if (hasCtxFilter) ctx.filter = 'grayscale(100%)';
-                if (window.innerHeight > window.innerWidth) { ctx.translate(w, h); ctx.scale(-1, -1); } // Portrait
-                ctx.drawImage(sumberVideoAsli, 0, 0, w, h);
-                ctx.restore();
-                if (!hasCtxFilter) { // fallback grayscale untuk Safari
-                    ctx.globalCompositeOperation = 'saturation';
-                    ctx.fillStyle = '#000';
-                    ctx.fillRect(0, 0, w, h);
-                    ctx.globalCompositeOperation = 'source-over';
-                }
-            }
-            requestAnimationFrame(drawFrame);
-        }
-
-        async function connectToAgora(stream) {
-            const canvasTrack = canvasEfek.captureStream(30).getVideoTracks()[0];
-            customVideoTrack = AgoraRTC.createCustomVideoTrack({
-                mediaStreamTrack: canvasTrack, optimizationMode: 'motion', bitrateMin: 400, bitrateMax: 1500
-            });
-            const audioTrack = stream.getAudioTracks()[0];
-            if (audioTrack) localAudioTrack = AgoraRTC.createCustomAudioTrack({ mediaStreamTrack: audioTrack });
-
-            setupRemoteEvents();
-
-            // Coba lagi otomatis jika gagal menyambung
-            for (let attempt = 1; ; attempt++) {
-                try {
-                    updateStatus("Menyambung ke channel Agora...");
-                    await client.join(APP_ID, CHANNEL, TOKEN, null);
-                    await client.publish([localAudioTrack, customVideoTrack].filter(Boolean));
-                    updateStatus('', false);
-                    console.log("Broadcast dengan efek dimulai.");
-                    return;
-                } catch (err) {
-                    console.error(err);
-                    updateStatus(`Gagal menyambung (${err.message || err.code}). Mencoba lagi...`);
-                    try { await client.leave(); } catch (e) {}
-                    await new Promise(r => setTimeout(r, Math.min(3000 * attempt, 15000)));
-                }
-            }
-        }
-
-        window.addEventListener('pagehide', () => { client.leave(); });
-        window.addEventListener('load', startBroadcast);
-    </script>
+  antiSleep();
+  startCamera(0);
+})();
+</script>
 </body>
 </html>
